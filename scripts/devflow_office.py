@@ -259,6 +259,9 @@ def normalize_name(value) -> str | None:
     return None if name in ("", "unknown") else name
 
 
+BACKGROUND_LAUNCH_SECONDS = 10
+
+
 def resolve_events(events: list[dict]) -> list[dict]:
     """Normalize names and give every agent_stop the agent it closes.
 
@@ -267,7 +270,9 @@ def resolve_events(events: list[dict]) -> list[dict]:
     start only when it matches by agent_key (hashed agent_id) or agent name;
     anonymous or unmatched stops are dropped. delegate_done (PostToolUse on the
     Agent tool, i.e. the subagent returned to the main session) closes the
-    oldest open start of that agent type and is reported as an agent_stop.
+    oldest open start of that agent type and is reported as an agent_stop,
+    except a keyed start only seconds old: that is a background launch (the
+    Agent tool returned at once) and its own SubagentStop will close it.
     """
     open_starts: list[dict] = []
     kept: list[dict] = []
@@ -290,7 +295,10 @@ def resolve_events(events: list[dict]) -> list[dict]:
             if key:
                 match = next((s for s in open_starts if s.get("agent_key") == key), None)
             if match is None and name:
-                match = next((s for s in open_starts if s["agent"] == name), None)
+                done_at = _parse_ts(event.get("ts")) if kind == "delegate_done" else 0.0
+                match = next((s for s in open_starts if s["agent"] == name
+                              and not (done_at and s.get("agent_key")
+                                       and done_at - _parse_ts(s.get("ts")) < BACKGROUND_LAUNCH_SECONDS)), None)
             if match is None:
                 continue
             open_starts.remove(match)

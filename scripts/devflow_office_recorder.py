@@ -12,7 +12,9 @@ Hook events handled (read from stdin):
     PreToolUse  tool_name=Agent|Task -> delegate (subagent_type only)
     PreToolUse  Edit|Write|NotebookEdit|Bash|Read|Grep|Glob -> tool
     PreToolUse  AskUserQuestion|ExitPlanMode -> attention (question / plan)
-    PostToolUse Agent|Task          -> delegate_done (subagent returned)
+    PostToolUse Agent|Task          -> delegate_done (subagent returned); skipped when the
+                                       agent was launched in the background ("Async agent
+                                       launched"), whose end comes from SubagentStop
     PostToolUse AskUserQuestion|ExitPlanMode -> resume
     Notification                    -> attention (permission / idle / question)
     Stop                            -> attention (turn_end: waiting for the user)
@@ -51,6 +53,9 @@ DELEGATION_TOOLS = frozenset({"Agent", "Task"})
 ATTENTION_TOOLS = {"AskUserQuestion": "question", "ExitPlanMode": "plan"}
 _PERMISSION_TOOL = re.compile(r"\buse ([A-Za-z_][\w:.-]{0,63})")
 _FORBIDDEN_NAME_PARTS = ("token", "secret", "password", "credential", "api_key", "apikey")
+# The Agent tool returns at once for a background agent, with or without
+# run_in_background ("Async agent launched successfully"); that is not the end.
+_BACKGROUND_REPLY = re.compile(r"async agent launched|backgrounded agent|async_launched", re.IGNORECASE)
 
 
 def _now() -> str:
@@ -94,6 +99,23 @@ def _skill_name(tool_input: dict) -> str:
         if name:
             return name.lstrip("/")
     return ""
+
+
+def _backgrounded(tool_input: dict, response) -> bool:
+    """True when the Agent call only launched a background agent (read here, never stored)."""
+    if tool_input.get("run_in_background") is True:
+        return True
+    if isinstance(response, dict):
+        status = " ".join(str(response.get(k) or "") for k in ("status", "type", "state")).lower()
+        if "async" in status or "background" in status or "launched" in status:
+            return True
+    if response is None:
+        return False
+    try:
+        text = response if isinstance(response, str) else json.dumps(response, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return False
+    return bool(_BACKGROUND_REPLY.search(text[:400]))
 
 
 def _notification_reason(raw: dict) -> tuple[str, str]:
@@ -155,6 +177,8 @@ def build_event(raw: dict, cwd: Path, deny_hook: str = "", deny_reason: str = ""
         return dict(base, kind="resume")
     if hook_event == "PostToolUse":
         if tool in DELEGATION_TOOLS:
+            if _backgrounded(tool_input, raw.get("tool_response")):
+                return None
             sub = _clean_name(tool_input.get("subagent_type"))
             return dict(base, kind="delegate_done", subagent=sub) if sub else None
         if tool in ATTENTION_TOOLS:
