@@ -937,7 +937,7 @@
   const esc = DF.esc;
   function renderStrip(s) {
     const el = $('#taskstrip'); const tasks = (s.run && s.run.tasks) || [];
-    if (!tasks.length) { el.innerHTML = `<div class="empty">${s.run ? 'Task graph henüz oluşturulmadı' : 'Run bekleniyor — ajanlar çalıştıkça ofis canlanır'}</div>`; return; }
+    if (!tasks.length) { el.innerHTML = `<div class="empty">${s.run ? 'Task graph henüz oluşturulmadı' : 'Run yok · serbest çalışma — görev şeridi claude-devflow launch ile açılan run\'larda dolar'}</div>`; return; }
     el.innerHTML = tasks.map(t => {
       const st = t.status; const cls = st === 'completed' || st === 'verified' ? 'done' : st === 'in_progress' ? 'active' : st === 'awaiting_human_approval' ? 'human' : st === 'failed' || st === 'blocked' ? 'bad' : '';
       const mark = cls === 'done' ? '✓' : cls === 'human' ? '⏳' : cls === 'bad' ? '!' : '';

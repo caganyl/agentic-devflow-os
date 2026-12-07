@@ -506,6 +506,13 @@ class UiStaticTest(unittest.TestCase):
             result = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, f"{path.name}: {result.stderr}")
 
+    def test_map_overlay_style_does_not_leak(self):
+        # The task strip's "Run bekleniyor" box shares the class name; an unscoped
+        # overlay rule once covered the whole office when there was no run.
+        css = (UI_DIR / "app.css").read_text(encoding="utf-8")
+        self.assertNotRegex(css, r"(?m)^\.empty[\s{.:,]")
+        self.assertIn(".map-stage .empty {", css)
+
     def test_no_remote_scripts_or_styles(self):
         # Corporate proxies and offline laptops: the hub never loads code from a CDN.
         for path in UI_DIR.iterdir():
