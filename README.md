@@ -23,7 +23,10 @@ git clone https://github.com/caganyl/agentic-devflow-os.git ~/Developer/agentic-
 claude-devflow doctor                           # git, python3, jq, claude ve PATH kontrolü
 
 # 2. Hedef projede oturum aç: bootstrap (plugin build, branch, CLAUDE.md,
-#    rule'lar, docs iskeleti, REQ-001 manifesti, .devflow/) + claude --plugin-dir
+#    rule'lar, docs iskeleti, REQ-001 manifesti, .devflow/) + claude --plugin-dir.
+#    Aynı komut ofis hub'ını arka planda açar (ofis + kontrol odası + kod haritası
+#    tek uygulama penceresinde), kod haritasını gerekirse arka planda kurar ve
+#    Claude'un altına DevFlow durum satırını ekler. Ayrı terminal gerekmez.
 cd ~/Developer/projects/benim-projem
 claude-devflow
 
@@ -37,8 +40,8 @@ devflow-manifest 002
 # 5. Onaylı manifeste bağlı managed run başlat (önce --dry-run ile bak)
 claude-devflow launch --objective "REQ-002: kısa açıklama" --req-id REQ-002
 
-# 6. (İsteğe bağlı) Ayrı bir terminalde ekibi canlı ofis olarak izle
-claude-devflow office            # örnek run için: claude-devflow office --demo
+# 6. Ofis penceresini kapattıysan yeniden aç; örnek run için demo
+claude-devflow office            # örnek run: claude-devflow office --demo (port 4747)
 ```
 
 Gereken: Python 3.9+, Bash, `jq`, Git ve Claude Code CLI (bkz. [Bağımlılıklar](#bagimliliklar)).
@@ -387,7 +390,7 @@ claude-devflow launch --objective "..." --req-id REQ-NNN
 | Komut | Ne yapar |
 |---|---|
 | [`bin/install`](bin/install) | Komutları `~/.local/bin`'e (`DEVFLOW_BIN_DIR`) symlink'ler; klasör PATH'te değilse shell dosyasına işaretli blok ekler; eski `claude-devflow` fonksiyon/alias tanımlarını raporlar. `--no-path`, `--uninstall` |
-| [`bin/claude-devflow`](bin/claude-devflow) | `scripts/devflow_bootstrap.sh` + `claude --plugin-dir`; `launch …` alt komutu `scripts/devflow_operations.py launch --target "$PWD"` çağırır; `office` alt komutu `scripts/devflow_office.py` ile son 12 saatte aktif olan DevFlow projelerini canlı ofis görünümünde sekmeler halinde açar (yalnızca `127.0.0.1`, salt okunur, `--demo` örnek iki ofis oynatır; `--share` bu bilgisayarın ofislerini yerel ağda token'la salt okunur paylaşır, `--remote HOST --token T` paylaşılan ofisi uzak sekme olarak ekler, `--forget-remote HOST` kaldırır); `doctor` ön koşulları kontrol eder. Symlink'ten çağrılsa da framework kökünü kendisi bulur |
+| [`bin/claude-devflow`](bin/claude-devflow) | `scripts/devflow_bootstrap.sh` + ofis hub'ı (`devflow_office.py ensure`) + durum satırı (`--settings`) + `claude --plugin-dir`; `launch …` alt komutu `scripts/devflow_operations.py launch --target "$PWD"` çağırır; `office` alt komutu ofis penceresini açar, hub kapalıysa `scripts/devflow_office.py`'yi önde çalıştırır (son 12 saatte aktif DevFlow projeleri sekmeler halinde; yalnızca `127.0.0.1`, salt okunur; `--demo` örnek iki ofis oynatır; `--share` bu bilgisayarın ofislerini yerel ağda token'la salt okunur paylaşır, `--remote HOST --token T` paylaşılan ofisi uzak sekme olarak ekler, `--forget-remote HOST` kaldırır; `office stop` arka plandaki hub'ı kapatır); `doctor` ön koşulları, hub'ı ve pencere tarayıcısını kontrol eder. Symlink'ten çağrılsa da framework kökünü kendisi bulur |
 | [`bin/devflow-manifest`](bin/devflow-manifest) | `scripts/devflow_new_manifest.sh` ile `draft` ownership manifesti üretir |
 
 Bootstrap adımları (hepsi idempotent): framework repo içindeyse çıkar · plugin eskiyse yeniden
@@ -407,6 +410,29 @@ backend, frontend, database, ai-data ve qa-automation alt ajanlarına gider
 Kapatmak: `DEVFLOW_PONYTAIL=0 claude-devflow`. Güncellemek:
 `scripts/sync_ponytail.sh <commit>`, sonra testler.
 
+**Ofis hub'ı (tek komut):** `claude-devflow` Claude'u açmadan önce
+`scripts/devflow_office.py ensure` çalıştırır: `127.0.0.1:4646`'da (`DEVFLOW_OFFICE_PORT`)
+tek bir arka plan süreci yoksa başlatır, varsa projeyi sekme olarak ekler; sürüm değiştiyse
+(`git pull`) eski arka plan hub'ını kapatıp yenisini açar. Açık pencere yoksa Edge/Chrome'un
+`--app` modunda adres çubuksuz bir uygulama penceresi açar (`DEVFLOW_OFFICE_WINDOW=tab` normal
+sekme, `DEVFLOW_OFFICE_BROWSER` tarayıcı yolu, `DEVFLOW_OFFICE_OPEN=0` hiç açmaz). Pencerede
+üç görünüm var: **Ofis** (izometrik piksel-art ofis: ajanlar masalarında çalışır, skill için
+kitaplığa yürür, plan/contract/ADR işinde toplantı odasına geçer, sonucu orkestratöre teslim
+eder; hook görevlileri engeli kırmızı ışınla gösterir; ajana tıklayınca görev, skill'ler,
+dokunduğu dosyalar ve engeller), **Kontrol odası** (ajan kulvarlı zaman çizelgesi, görev akışı,
+onay kapıları, hook engelleri tablosu, filtreli olay akışı) ve **Kod haritası** (aşağıda).
+Arka plandaki hub, açık pencere yokken `DEVFLOW_OFFICE_IDLE_HOURS` (6) saat hiçbir projede
+hareket görmezse kapanır; `claude-devflow office stop` hemen kapatır, `DEVFLOW_OFFICE=0` hiç
+açmaz. Hub yalnızca okur; Host başlığı yerel olmayan istekleri reddeder ve sayfadan gelen tek
+yazma isteği "haritayı kur" düğmesidir. Sayfa CDN'den hiçbir şey yüklemez (şirket proxy'si
+ve çevrimdışı makinede de çalışır).
+
+**Durum satırı:** `claude-devflow`, Claude Code'u `--settings ~/.devflow-office/statusline-settings.json`
+ile açar (yalnızca o oturum; `~/.claude`'a dokunulmaz). Satır çalışan ajanları, run görev
+ilerlemesini, insan onayı/soru beklemesini, son hook engelini, kod haritası durumunu ve ofis
+linkini gösterir (`scripts/devflow_statusline.py`, 3 sn'de bir yenilenir). Kendi `statusLine`
+komutunuz varsa ikinci satırda aynen çalışır. Kapatmak: `DEVFLOW_STATUSLINE=0`.
+
 **Kod haritası (opsiyonel, Graphify):** `claude-devflow map` bulunulan projede
 [Graphify](https://github.com/Graphify-Labs/graphify) (Apache-2.0) ile yerel bir sembol grafiği
 kurar: kim kimi çağırıyor, hangi sınıf hangi interface'i uyguluyor, DI kayıtları, `@/` alias'lı
@@ -416,8 +442,17 @@ veya git hook'larına dokunulmaz, çıktı `.devflow/cache/code-map/` altındad�
 Ajanlar `python3 "$DEVFLOW_CODE_MAP_SCRIPT" affected|explain|path|query ...` ile sorgular
 (security-red-team ve architecture-analyst için hook yalnızca bu salt-okunur komutlara izin verir;
 `build` yalnızca insan/ana oturum). Harita kanıttır, gerçeğin kaynağı değildir:
-`.claude/rules/agent-common.md`. Kurulum: `uv tool install graphifyy==0.9.93`; kod değişince
-`claude-devflow map` ile güncellenir (`claude-devflow map status` eskiyi gösterir).
+`.claude/rules/agent-common.md`. Kurulum: `uv tool install graphifyy==0.9.93`. `claude-devflow`
+harita eksik veya eskiyse onu arka planda kurar (`DEVFLOW_MAP_AUTO=0` kapatır; elle:
+`claude-devflow map`, durum: `claude-devflow map status`). Ofisteki **Kod haritası** sekmesi
+haritayı `scripts/devflow_map_data.py` ile okur ve dört görünüm sunar: **Klasör** (iç içe
+klasör → dosya → sembol, yakınlaştıkça açılır), **Topluluk** (Graphify toplulukları, LLM'siz
+klasör adlarıyla), **Katman** (`devflow_arch_scan.py`'nin .NET katmanları ve frontend bantları;
+onaylı profil varsa onun `allowed_references` kuralı, yoksa öneri kuralı; aykırı bağımlılıklar
+kırmızı ok) ve **Şehir** (izometrik kod şehri: bölge = proje/uygulama, bina = dosya; taban
+sembol sayısıyla, yükseklik bağımlılıkla büyür). Her görünümde arama, etki alanı (tersine
+bağımlılıkla 3 halka), iki öğe arası yol, canlı katman (ajanın o an dokunduğu dosya kendi
+renginde parlar, engel kırmızı yanıp söner) ve bu run'ın ısı haritası vardır.
 
 **Windows notu:** Hook'lar `bash` (Git Bash), `jq` ve `python3` gerektirir ve bunlar Claude
 Code sürecinin PATH'inde olmalıdır; biri eksikse tüm Bash/Write/Edit çağrıları fail-closed
@@ -435,7 +470,8 @@ function claude-devflow { & "$env:DEVFLOW_HOME\scripts\claude-devflow.ps1" @args
 ```
 
 Script proxy değişkenlerine dokunmaz; şirket proxy'sini açıp kapatma gibi kişisel ayarlar
-profildeki fonksiyonda, bu satırdan önce kalır. Git Bash farklı bir yerdeyse `DEVFLOW_BASH`
+profildeki fonksiyonda, bu satırdan önce kalır. Ofis hub'ı `127.0.0.1`'e proxy'siz bağlanır;
+Windows'ta pencere Edge ile açılır ve durum satırı Claude Code'un Git Bash'i üzerinden çalışır. Git Bash farklı bir yerdeyse `DEVFLOW_BASH`
 ile yolunu verin.
 
 <a id="testler"></a>
@@ -467,6 +503,7 @@ PATH'te olmalıdır.
 | GitHub CLI (`gh`) | opsiyonel | PR işlemleri (ajanlar için yalnızca okuma) |
 | Node.js | opsiyonel (Claude Code ile gelir) | Ponytail hook'ları; yoksa Ponytail yüklenmez |
 | Graphify (`graphifyy`) | opsiyonel, 0.9.93 | Kod haritası (`claude-devflow map`); Python 3.10+ ve PyPI erişimi ister |
+| Chrome, Edge, Brave veya Chromium | opsiyonel | Ofisin adres çubuksuz uygulama penceresi (`--app`); yoksa varsayılan tarayıcıda sekme açılır |
 
 Üçüncü parti Python paketi yoktur. Hedef projede `agent-reviews` ve `impeccable` gibi araçlar
 yalnızca sabit sürümlü devDependency olarak kuruluysa `npx --no-install` ile kullanılır.
@@ -504,6 +541,10 @@ yalnızca sabit sürümlü devDependency olarak kuruluysa `npx --no-install` ile
   çıkarır; sonuç "gözlem"dir ve insan onayından önce kural sayılmaz.
 - **docs-writer kapısı metin tabanlıdır.** Yorumları ayıklayıp eski/yeni metni karşılaştırır;
   regex literal'leri gibi uç durumlar yanlış sınıflanabilir, kapı diff incelemesinin yerini almaz.
+- **Ofis ve kod haritası gözlemdir.** Ofis telemetriden (`.devflow/office/events.jsonl`) beslenir;
+  ajanların yürüme animasyonu olayları gerçek zamandan birkaç saniye geriden oynatabilir. Kod
+  haritasında frontend → backend HTTP bağı görünmez (o sınır contract'tır) ve katman kuralı
+  onaylı profil yoksa yalnızca öneridir.
 - **Delegation kanıtı içerik değil yaşam döngüsüdür:** bir alt ajanın başladığını ve bittiğini
   kaydeder, ne yaptığını kaydetmez (bilinçli gizlilik tercihi).
 - **MCP:** plugin MCP sunucusu bağlamaz; politika ADR-009 (izin kuralları + isteğe bağlı

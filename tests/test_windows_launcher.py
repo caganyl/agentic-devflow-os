@@ -75,6 +75,8 @@ class BehaviorTest(unittest.TestCase):
                    GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.com")
         for key in ("DEVFLOW_HOME", "DEVFLOW_PONYTAIL", "PONYTAIL_DEFAULT_MODE", "PONYTAIL_SUBAGENT_MATCHER"):
             env.pop(key, None)
+        # Hub and status line have their own tests (test_devflow_hub.py).
+        env.update(DEVFLOW_OFFICE="0", DEVFLOW_STATUSLINE="0")
         if not node:
             # Hide any real node on the host.
             env["PATH"] = os.pathsep.join([str(self.tools)] + [d for d in env["PATH"].split(os.pathsep)[1:]

@@ -44,6 +44,8 @@ class CliInstallTest(unittest.TestCase):
             "SHELL": "/bin/zsh",
             "PATH": os.pathsep.join([*map(str, path_extra), str(self.tools), system_path]),
             "DEVFLOW_BIN_DIR": str(self.bin_dir),
+            # Hub and status line have their own tests (test_devflow_hub.py).
+            "DEVFLOW_OFFICE": "0", "DEVFLOW_STATUSLINE": "0",
             "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
             "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com",
         }

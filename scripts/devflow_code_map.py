@@ -17,6 +17,9 @@ Kullanım:
 
 Güvenlik:
 - Harita yalnızca <root>/.devflow/cache/code-map/ altına yazılır (gitignore'da).
+  build durumunu status.json'a yazar (building/ready/failed); ofis hub'ı ve
+  durum satırı oradan okur. `claude-devflow` haritayı eksik veya eskiyse
+  arka planda kurar (start_background_build; DEVFLOW_MAP_AUTO=0 kapatır).
 - GRAPHIFY_BACKEND=none ve GRAPHIFY_NO_AUTO_REFRESH=1 ile çalışır; *_API_KEY
   ortam değişkenleri alt sürece verilmez. Kod hiçbir yere gönderilmez,
   ~/.claude veya git hook'larına dokunulmaz.
@@ -32,11 +35,13 @@ Stdlib only.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 GRAPHIFY_VERSION = "0.9.93"
@@ -46,6 +51,7 @@ DEVFLOW_GITIGNORE = "cache/\nlogs/\n*.tmp\n"
 SECRET_ENV = re.compile(r"(API_KEY|API_TOKEN|_SECRET|ACCESS_KEY)$", re.IGNORECASE)
 READ_COMMANDS = ("affected", "explain", "path", "query")
 DEFAULT_BUDGET = "1500"
+BUILD_TIMEOUT = 30 * 60
 
 
 def find_graphify() -> str | None:
@@ -112,18 +118,89 @@ def ensure_gitignored(root: Path) -> None:
               file=sys.stderr)
 
 
+def status_file(root: Path) -> Path:
+    return root / MAP_REL / "status.json"
+
+
+def read_status(root: Path) -> dict:
+    try:
+        data = json.loads(status_file(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    # A build that died without writing its result is not "building" forever.
+    if data.get("state") == "building" and time.time() - float(data.get("started", 0) or 0) > BUILD_TIMEOUT:
+        data = dict(data, state="failed", error="kurulum yarıda kaldı")
+    return data
+
+
+def write_status(root: Path, **fields) -> None:
+    path = status_file(root)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"status.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(fields, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
 def cmd_build(root: Path, binary: str, env: dict) -> int:
     ensure_gitignored(root)
     (root / MAP_REL).mkdir(parents=True, exist_ok=True)
-    result = subprocess.run([binary, "update", str(root)], env=env, cwd=str(root),
-                            capture_output=True, text=True)
+    started = time.time()
+    write_status(root, state="building", started=started, pid=os.getpid())
+    try:
+        result = subprocess.run([binary, "update", str(root)], env=env, cwd=str(root),
+                                capture_output=True, text=True, timeout=BUILD_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        write_status(root, state="failed", started=started, finished=time.time(), error=str(exc)[:200])
+        print(f"Kod haritası kurulamadı: {exc}", file=sys.stderr)
+        return 1
     if result.returncode != 0:
+        output = (result.stderr or result.stdout).strip()
+        error = output.splitlines()[-1][:200] if output else f"graphify çıkış kodu {result.returncode}"
+        write_status(root, state="failed", started=started, finished=time.time(), error=error)
         sys.stderr.write(result.stdout + result.stderr)
         return 1
     rebuilt = [line for line in result.stdout.splitlines() if "Rebuilt:" in line]
     summary = rebuilt[-1].split("Rebuilt:", 1)[1].strip() if rebuilt else "güncellendi"
+    write_status(root, state="ready", started=started, finished=time.time(), summary=summary)
     print(f"Kod haritası: {summary} -> {MAP_REL.as_posix()}/graph.json")
     return 0
+
+
+def start_background_build(root: Path) -> str:
+    """Rebuild the map in a detached process when it is missing or stale.
+
+    Called by `claude-devflow` (a human-started session) so the map is fresh
+    without blocking Claude's start. Returns what happened: "no-graphify",
+    "current", "building" (already running) or "started".
+    """
+    if not find_graphify():
+        return "no-graphify"
+    if read_status(root).get("state") == "building":
+        return "building"
+    if graph_file(root).is_file() and not staleness(root):
+        return "current"
+    (root / MAP_REL).mkdir(parents=True, exist_ok=True)
+    ensure_gitignored(root)
+    write_status(root, state="building", started=time.time())
+    log = open(root / MAP_REL / "build.log", "w", encoding="utf-8")
+    try:
+        kwargs = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT, "cwd": str(root)}
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED | NEW_GROUP | NO_WINDOW
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "build", "--root", str(root)], **kwargs)
+    except OSError as exc:
+        write_status(root, state="failed", started=time.time(), error=str(exc)[:200])
+        return "failed"
+    finally:
+        log.close()
+    return "started"
 
 
 def cmd_status(root: Path) -> int:
