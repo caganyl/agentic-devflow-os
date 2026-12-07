@@ -975,6 +975,8 @@
     if (DF.state.multi && !DF.state.multi.projects.length) return 'Aktif DevFlow projesi yok. Bir projede claude-devflow ile oturum açınca ofis kendiliğinden gelir.';
     if (!s.initialized) return `${s.target} içinde .devflow/ yok. claude-devflow ile bir oturum başlatınca ofis canlanır.`;
     if (!s.telemetry && !(s.events || []).length) return 'Henüz olay gelmedi. Claude oturumunu güncel DevFlow plugin’iyle yeniden başlat; yeni hook o zaman yüklenir.';
+    const working = Object.entries(s.agents || {}).filter(([k, v]) => v.working && k !== MAIN).map(([k]) => k);
+    if (working.length) return `${working.length} ajan çalışıyor: ${working.join(', ')}.`;
     if (!s.run) return 'Run yok; ana oturum ve ajanlar çalıştıkça burada görünür.';
     return 'Ofis sakin. Yeni bir delegasyon bekleniyor.';
   }
