@@ -378,6 +378,17 @@ class SnapshotTest(_TargetCase):
         self.append(ts=now, kind="agent_stop", agent_key="bg1")
         self.assertFalse(office.OfficeState(self.target).snapshot["agents"]["backend-engineer"]["working"])
 
+    def test_early_delegate_done_does_not_close_a_keyed_background_start(self):
+        start = office.datetime.now(office.timezone.utc) - timedelta(minutes=5)
+        fmt = lambda t: t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        self.append(ts=fmt(start), kind="agent_start", agent="devflow-plugin:backend-engineer", agent_key="bg2")
+        self.append(ts=fmt(start + timedelta(seconds=1)), kind="delegate_done",
+                    subagent="devflow-plugin:backend-engineer")
+        self.assertTrue(office.OfficeState(self.target).snapshot["agents"]["backend-engineer"]["working"])
+        self.append(ts=fmt(start + timedelta(minutes=3)), kind="delegate_done",
+                    subagent="devflow-plugin:backend-engineer")
+        self.assertFalse(office.OfficeState(self.target).snapshot["agents"]["backend-engineer"]["working"])
+
     def test_attention_opens_and_clears(self):
         now = office.datetime.now(office.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.00Z")
         self.append(ts=now, kind="tool", tool="Bash")
