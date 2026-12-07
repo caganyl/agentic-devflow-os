@@ -1,14 +1,28 @@
 #!/usr/bin/env python3
 """
-DevFlow Ofis — canlı ofis görünümü.
+DevFlow Ofis hub'ı — canlı ofis, kontrol odası ve kod haritası tek sayfada.
 
-Bir target projenin .devflow/ çalışma alanını okur ve ajan ekibini bir ofis
-olarak gösteren yerel bir sayfa sunar: kim çalışıyor, hangi skill'i aldı,
-handoff'lar, onay kapıları ve hook engelleri.
+Bir veya daha fazla target projenin .devflow/ çalışma alanını okur ve yerel
+bir sayfa sunar: izometrik ofis (kim çalışıyor, hangi skill'i aldı, handoff'lar,
+hook engelleri), kontrol odası (ajan zaman çizelgesi, görev akışı, onay
+kapıları, deny listesi) ve Graphify kod haritası (klasör/topluluk/katman/şehir).
 
-    python3 scripts/devflow_office.py [--target PATH] [--port 4646] [--no-open]
-    python3 scripts/devflow_office.py --demo        # örnek iki ofisi canlı oynatır
-    claude-devflow office [--demo] [--port N]       # aynı şey, bulunulan proje için
+    claude-devflow                                  # hub arka planda yoksa açar (ensure)
+    python3 scripts/devflow_office.py ensure --target PATH   # hub'ı garanti et, gerekirse pencere aç
+    python3 scripts/devflow_office.py stop          # arka plandaki hub'ı kapat
+    python3 scripts/devflow_office.py open          # açık hub'a pencere aç
+    python3 scripts/devflow_office.py [--target PATH] [--port 4646] [--no-open]   # önde çalıştır
+    python3 scripts/devflow_office.py --demo        # örnek iki ofisi canlı oynatır (port 4747)
+    claude-devflow office [--demo] [--port N]       # hub açıksa pencere açar, yoksa önde çalıştırır
+
+Tek hub: 127.0.0.1:4646 (DEVFLOW_OFFICE_PORT) üzerinde tek süreç çalışır;
+~/.devflow-office/hub.json pid, port, sürüm ve kapatma token'ını tutar.
+`ensure` sürüm farkı görürse arka plandaki eski hub'ı kapatıp yenisini açar.
+Arka plandaki hub, açık pencere yokken DEVFLOW_OFFICE_IDLE_HOURS (6) saat
+hiçbir projede hareket görmezse kendini kapatır. Pencere Edge/Chrome'un
+--app modunda (adres çubuksuz) açılır; DEVFLOW_OFFICE_WINDOW=tab normal sekme,
+DEVFLOW_OFFICE_BROWSER tarayıcı yolu, DEVFLOW_OFFICE_OPEN=0 hiç açmama,
+DEVFLOW_OFFICE=0 hub'ı tamamen kapatır.
 
 Birden fazla ofis (sekmeler):
     Kayıt aracı her aktif projeyi ~/.devflow-office/projects.json'a not eder;
@@ -26,9 +40,13 @@ Veri kaynakları (yalnızca okunur, hiçbir şey yazılmaz):
     .devflow/office/events.jsonl       devflow_office_recorder.py telemetrisi
     .devflow/delegation-events/*.json  office telemetrisi yoksa start/stop yedeği
 
-Sunucu varsayılan olarak yalnızca 127.0.0.1'e bağlanır. --share verilirse yerel
-ağa açılır ama yerel olmayan isteklere yalnızca /api/share ucunu, yalnızca özel
-ağ adreslerinden ve yalnızca geçerli token'la, salt okunur olarak sunar.
+    .devflow/cache/code-map/graph.json Graphify kod haritası (devflow_map_data.py)
+
+Sunucu varsayılan olarak yalnızca 127.0.0.1'e bağlanır ve Host başlığı yerel
+olmayan istekleri reddeder (DNS rebinding). --share verilirse yerel ağa açılır
+ama yerel olmayan isteklere yalnızca /api/share uçlarını, yalnızca özel ağ
+adreslerinden ve yalnızca geçerli token'la, salt okunur olarak sunar. Sayfadan
+gelen tek yazma isteği "haritayı kur" düğmesidir (X-DevFlow-Hub başlığı ister).
 Yalnızca standart kütüphane kullanır.
 """
 
@@ -37,6 +55,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import importlib.util
 import ipaddress
 import json
 import os
@@ -44,20 +63,27 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-FRAMEWORK_ROOT = Path(__file__).resolve().parent.parent
-UI_FILE = Path(__file__).resolve().parent / "devflow_office_ui.html"
+SCRIPTS_DIR = Path(__file__).resolve().parent
+FRAMEWORK_ROOT = SCRIPTS_DIR.parent
+UI_DIR = SCRIPTS_DIR / "office_ui"
+UI_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+APP_ID = "devflow-office"
 MAX_EVENTS = 300
+HISTORY_EVENTS = 6000
 STALE_AGENT_SECONDS = 20 * 60
 POLL_SECONDS = 0.5
 MAIN = "@main"
@@ -76,11 +102,16 @@ def _read_json(path: Path):
         return None
 
 
+_FRACTION = re.compile(r"\.(\d+)")
+
+
 def _parse_ts(value) -> float:
     if not isinstance(value, str):
         return 0.0
+    # Python 3.9's fromisoformat takes only 3 or 6 fraction digits; the recorder writes 2.
+    text = _FRACTION.sub(lambda m: "." + (m.group(1) + "000000")[:6], value.replace("Z", "+00:00"), count=1)
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(text).timestamp()
     except ValueError:
         return 0.0
 
@@ -132,6 +163,29 @@ def read_office_events(devflow: Path) -> list[dict]:
         return []
     events = []
     for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and isinstance(event.get("kind"), str):
+            event["id"] = hashlib.sha1(line.encode("utf-8")).hexdigest()[:12]
+            events.append(event)
+    return events
+
+
+def read_history_events(devflow: Path, limit: int = HISTORY_EVENTS) -> list[dict]:
+    """Like read_office_events but reaches into the rotated log for a longer timeline."""
+    office = devflow / "office"
+    lines: list[str] = []
+    for name in ("events.1.jsonl", "events.jsonl"):
+        log = office / name
+        if log.is_file():
+            try:
+                lines += log.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                pass
+    events = []
+    for line in lines[-limit:]:
         try:
             event = json.loads(line)
         except ValueError:
@@ -375,6 +429,15 @@ class OfficeState:
             self.cond.notify_all()
         return True
 
+    def history(self, limit: int = HISTORY_EVENTS) -> dict:
+        """The longer event timeline for the control room (same ids as the snapshot)."""
+        office = read_history_events(self.devflow, limit)
+        has_lifecycle = any(e.get("kind") in ("agent_start", "agent_stop") for e in office)
+        events = office + ([] if has_lifecycle else read_delegation_events(self.devflow)) + list(self._synthetic)
+        events.sort(key=lambda e: _parse_ts(e.get("ts")))
+        return {"target": self.target.name, "run": self.snapshot.get("run"),
+                "events": resolve_events(events)[-limit:]}
+
     def watch(self, stop: threading.Event) -> None:
         while not stop.is_set():
             try:
@@ -522,6 +585,16 @@ class RemoteFeed:
             self.poll()
             stop.wait(REMOTE_POLL_SECONDS)
 
+    def fetch(self, kind: str, office_id: str) -> dict:
+        """Map or history of one shared office, on demand (proxied for the local page)."""
+        url = f"{self.url}/{kind}?" + urllib.parse.urlencode({"id": office_id})
+        request = urllib.request.Request(url, headers={"X-DevFlow-Token": self.token})
+        with self.opener.open(request, timeout=15) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("bad share payload")
+        return data
+
 
 def office_summary(snap: dict) -> dict:
     agents = snap.get("agents") or {}
@@ -539,6 +612,7 @@ class MultiOffice:
         self.states: dict[str, OfficeState] = {}
         self.meta: dict[str, dict] = {}
         self.feeds: dict[str, RemoteFeed] = {}
+        self.remote_index: dict[str, tuple[str, str]] = {}
         self._feed_stop: threading.Event | None = None
         self.cond = threading.Condition()
         self.version = 0
@@ -597,7 +671,7 @@ class MultiOffice:
                 self.meta.pop(oid, None)
         self._sync_feeds()
 
-        projects, offices, parts = [], {}, []
+        projects, offices, parts, remote_index = [], {}, [], {}
         for oid in [i for i in self.meta if i in self.states]:
             snap = self.states[oid].snapshot
             offices[oid] = snap
@@ -615,6 +689,7 @@ class MultiOffice:
                 if not isinstance(office, dict) or not isinstance(office.get("snapshot"), dict):
                     continue
                 rid = project_id("r-", f"{host}|{office.get('id')}")
+                remote_index[rid] = (host, str(office.get("id") or ""))
                 snap = office["snapshot"]
                 offices[rid] = snap
                 summary = office_summary(snap) if feed.ok else {"working": 0, "attention": None}
@@ -622,6 +697,7 @@ class MultiOffice:
                                  "ide": str(office.get("ide") or "")[:16], "host": str(label)[:64],
                                  "remote": True, "reachable": feed.ok, "error": feed.error, **summary})
             parts.append((host, feed.ok, feed.error, feed.digest))
+        self.remote_index = remote_index
         digest = hashlib.sha1(json.dumps([parts, projects], sort_keys=True, default=str).encode()).hexdigest()
         if digest == self._digest:
             return False
@@ -631,6 +707,17 @@ class MultiOffice:
             self.snapshot = {"version": self.version, "projects": projects, "offices": offices}
             self.cond.notify_all()
         return True
+
+    def resolve(self, office_id: str):
+        """("local", OfficeState) | ("remote", RemoteFeed, remote office id) | None."""
+        if office_id in self.states:
+            return ("local", self.states[office_id])
+        if office_id in self.remote_index:
+            host, rid = self.remote_index[office_id]
+            feed = self.feeds.get(host)
+            if feed is not None:
+                return ("remote", feed, rid)
+        return None
 
     def share_payload(self) -> dict:
         return {"host": socket.gethostname().split(".")[0][:64],
@@ -657,15 +744,62 @@ class MultiOffice:
 class OfficeServer(ThreadingHTTPServer):
     daemon_threads = True
 
+    def __init__(self, address, handler, mode: str = "foreground", hub_token: str = ""):
+        super().__init__(address, handler)
+        self.mode = mode
+        self.hub_token = hub_token
+        self.started = time.time()
+        self.clients = 0
+        self.last_client = time.time()
+        self.client_lock = threading.Lock()
+
+    def client_delta(self, delta: int) -> None:
+        with self.client_lock:
+            self.clients = max(0, self.clients + delta)
+            self.last_client = time.time()
+
     def handle_error(self, request, client_address):
         # A browser that reloads or closes mid-response is not an error worth a traceback.
         if isinstance(sys.exc_info()[1], ConnectionError):
             return
         super().handle_error(request, client_address)
 
+
+_map_data = None
+
+
+def map_data():
+    """devflow_map_data.py, loaded on first map request (it pulls in the arch scanner)."""
+    global _map_data
+    if _map_data is None:
+        spec = importlib.util.spec_from_file_location("devflow_map_data_for_office", SCRIPTS_DIR / "devflow_map_data.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _map_data = mod
+    return _map_data
+
+
+_MAP_CACHE = None
+
+
+def map_cache():
+    global _MAP_CACHE
+    if _MAP_CACHE is None:
+        _MAP_CACHE = map_data().MapCache()
+    return _MAP_CACHE
+
+
+def ui_file(name: str) -> Path | None:
+    """Only plain file names inside office_ui/ with a known type are served."""
+    if not re.fullmatch(r"[a-z0-9_-]+\.(html|js|css|svg)", name):
+        return None
+    path = UI_DIR / name
+    return path if path.is_file() else None
+
+
 def make_handler(office: MultiOffice, token: str | None = None):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "DevFlowOffice/2"
+        server_version = "DevFlowOffice/3"
 
         def log_message(self, *args):  # quiet
             pass
@@ -676,42 +810,131 @@ def make_handler(office: MultiOffice, token: str | None = None):
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 self.wfile.write(body)
             except ConnectionError:
                 pass
 
-        def _json(self, data: dict) -> None:
-            self._send(200, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+        def _json(self, data: dict, code: int = 200) -> None:
+            self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
         def _token_ok(self) -> bool:
             given = self.headers.get("X-DevFlow-Token", "")
             return bool(token) and hmac.compare_digest(given.encode("utf-8"), token.encode("utf-8"))
 
+        def _host_ok(self) -> bool:
+            # DNS rebinding: a page on another name must not read the local API.
+            host = (self.headers.get("Host") or "").strip().lower()
+            if not host:
+                return True
+            name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+            return name in ("127.0.0.1", "localhost", "[::1]")
+
+        def _query(self) -> dict:
+            query = urllib.parse.urlparse(self.path).query
+            return {k: v[-1] for k, v in urllib.parse.parse_qs(query).items()}
+
         def do_GET(self):  # noqa: N802
-            path = self.path.split("?", 1)[0]
+            path = urllib.parse.urlparse(self.path).path
             client = self.client_address[0]
-            if path == SHARE_PATH:
-                if not token or not is_lan_client(client):
-                    return self._send(403, b"forbidden", "text/plain")
-                if not self._token_ok():
-                    return self._send(401, b"token required", "text/plain")
-                return self._json(office.share_payload())
-            if not is_loopback_client(client):
-                # Shared mode exposes the read-only share endpoint only.
+            if path == SHARE_PATH or path.startswith(SHARE_PATH + "/"):
+                return self._share(path, client)
+            if not is_loopback_client(client) or not self._host_ok():
+                # Shared mode exposes the read-only share endpoints only.
                 return self._send(403, b"forbidden", "text/plain")
             if path in ("/", "/index.html"):
-                self._send(200, UI_FILE.read_bytes(), "text/html; charset=utf-8")
+                index = ui_file("index.html")
+                if index is None:
+                    return self._send(500, b"office_ui/index.html missing", "text/plain")
+                self._send(200, index.read_bytes(), UI_TYPES[".html"])
+            elif path.startswith("/ui/"):
+                found = ui_file(path[4:])
+                if found is None:
+                    return self._send(404, b"not found", "text/plain")
+                self._send(200, found.read_bytes(), UI_TYPES[found.suffix])
+            elif path == "/api/health":
+                srv = self.server
+                self._json({"app": APP_ID, "version": CODE_VERSION, "pid": os.getpid(),
+                            "mode": getattr(srv, "mode", "foreground"), "clients": getattr(srv, "clients", 0),
+                            "started": getattr(srv, "started", 0), "projects": len(office.snapshot.get("projects", []))})
             elif path == "/api/snapshot":
                 with office.cond:
                     snap = office.snapshot
                 self._json(snap)
             elif path == "/api/stream":
                 self._stream()
+            elif path == "/api/history":
+                self._project_data("history")
+            elif path == "/api/map":
+                self._project_data("map")
             else:
                 self._send(404, b"not found", "text/plain")
 
+        def do_POST(self):  # noqa: N802
+            path = urllib.parse.urlparse(self.path).path
+            if not is_loopback_client(self.client_address[0]) or not self._host_ok():
+                return self._send(403, b"forbidden", "text/plain")
+            if path == "/api/shutdown":
+                hub_token = getattr(self.server, "hub_token", "")
+                given = self.headers.get("X-DevFlow-Hub-Token", "")
+                if not hub_token or not hmac.compare_digest(given.encode("utf-8"), hub_token.encode("utf-8")):
+                    return self._send(403, b"forbidden", "text/plain")
+                self._json({"ok": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return None
+            if path == "/api/map/build":
+                # A cross-site form cannot set this header; only the hub page does.
+                if self.headers.get("X-DevFlow-Hub") != "1":
+                    return self._send(403, b"forbidden", "text/plain")
+                found = office.resolve(self._query().get("project", ""))
+                if not found or found[0] != "local":
+                    return self._json({"ok": False, "error": "yalnızca bu bilgisayardaki projeler"}, 400)
+                state = found[1]
+                try:
+                    root = map_data().map_root_for(state.target)
+                    result = map_data().code_map().start_background_build(root)
+                except Exception as exc:
+                    return self._json({"ok": False, "error": str(exc)[:200]}, 500)
+                return self._json({"ok": result in ("started", "building", "current"), "result": result})
+            return self._send(404, b"not found", "text/plain")
+
+        def _project_data(self, kind: str) -> None:
+            found = office.resolve(self._query().get("project", ""))
+            if not found:
+                return self._json({"error": "proje bulunamadı"}, 404)
+            try:
+                if found[0] == "remote":
+                    data = found[1].fetch(kind, found[2])
+                elif kind == "history":
+                    data = found[1].history()
+                else:
+                    data = map_cache().get(found[1].target)
+            except Exception as exc:
+                return self._json({"error": f"{kind} okunamadı: {exc}"[:240]}, 502)
+            self._json(data)
+
+        def _share(self, path: str, client: str) -> None:
+            if not token or not is_lan_client(client):
+                return self._send(403, b"forbidden", "text/plain")
+            if not self._token_ok():
+                return self._send(401, b"token required", "text/plain")
+            if path == SHARE_PATH:
+                return self._json(office.share_payload())
+            kind = path[len(SHARE_PATH) + 1:]
+            state = office.states.get(self._query().get("id", ""))
+            if kind not in ("history", "map") or state is None:
+                return self._send(404, b"not found", "text/plain")
+            try:
+                self._json(state.history() if kind == "history" else map_cache().get(state.target))
+            except Exception as exc:
+                self._json({"error": str(exc)[:200]}, 500)
+
         def _stream(self) -> None:
+            srv = self.server
+            counted = hasattr(srv, "client_delta")
+            if counted:
+                srv.client_delta(+1)
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -732,8 +955,256 @@ def make_handler(office: MultiOffice, token: str | None = None):
                     self.wfile.flush()
             except (ConnectionError, OSError):
                 return
+            finally:
+                if counted:
+                    srv.client_delta(-1)
 
     return Handler
+
+
+# ---------------------------------------------------------------------------
+# hub: one background server for every project, started by claude-devflow
+# ---------------------------------------------------------------------------
+
+DEFAULT_IDLE_HOURS = 6.0
+DEMO_PORT = 4747
+OPEN_DEBOUNCE_SECONDS = 30
+
+
+def code_version() -> str:
+    """Changes whenever the server or the page changes, so `ensure` can replace an old hub."""
+    digest = hashlib.sha1()
+    files = [Path(__file__).resolve(), SCRIPTS_DIR / "devflow_map_data.py", SCRIPTS_DIR / "devflow_code_map.py",
+             SCRIPTS_DIR / "devflow_arch_scan.py"]
+    if UI_DIR.is_dir():
+        files += sorted(UI_DIR.iterdir())
+    for path in files:
+        try:
+            digest.update(path.name.encode("utf-8") + path.read_bytes())
+        except OSError:
+            continue
+    return digest.hexdigest()[:12]
+
+
+CODE_VERSION = code_version()
+
+
+def hub_port(value=None) -> int:
+    if value:
+        return int(value)
+    env = os.environ.get("DEVFLOW_OFFICE_PORT", "")
+    return int(env) if env.isdigit() else DEFAULT_PORT
+
+
+def hub_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}/"
+
+
+def _local_opener():
+    # 127.0.0.1 must never go through a corporate proxy from HTTP(S)_PROXY.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def probe(port: int, timeout: float = 0.8) -> dict | None:
+    """Our hub's /api/health, {"foreign": True} when another program holds the port, or None."""
+    try:
+        with _local_opener().open(f"http://127.0.0.1:{port}/api/health", timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        if isinstance(data, dict) and data.get("app") == APP_ID:
+            return data
+        return {"foreign": True}
+    except urllib.error.HTTPError as exc:
+        # An office from before the hub (no /api/health) still says who it is.
+        if (exc.headers.get("Server") or "").startswith("DevFlowOffice/"):
+            return {"app": APP_ID, "version": "eski", "mode": "foreground", "clients": 0}
+        return {"foreign": True}
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return {"foreign": True}
+    except OSError:
+        return None
+
+
+def read_hub_file() -> dict:
+    data = _read_json(office_home() / "hub.json")
+    return data if isinstance(data, dict) else {}
+
+
+def write_hub_file(port: int, mode: str, hub_token: str) -> None:
+    _write_private_json(office_home() / "hub.json", {"pid": os.getpid(), "port": port, "mode": mode,
+                                                     "version": CODE_VERSION, "token": hub_token,
+                                                     "started": round(time.time(), 1)})
+
+
+def clear_hub_file() -> None:
+    path = office_home() / "hub.json"
+    if read_hub_file().get("pid") == os.getpid():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def request_shutdown(port: int, wait: float = 4.0) -> bool:
+    hub_token = read_hub_file().get("token") or ""
+    if not hub_token:
+        return False
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/shutdown", data=b"{}", method="POST",
+                                     headers={"X-DevFlow-Hub-Token": hub_token})
+    try:
+        _local_opener().open(request, timeout=2).read()
+    except (urllib.error.URLError, OSError):
+        return False
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        if probe(port, timeout=0.3) is None:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _detached_kwargs() -> dict:
+    kwargs = {"stdin": subprocess.DEVNULL, "cwd": str(Path.home())}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED | NEW_GROUP | NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+def spawn_hub(port: int) -> None:
+    home = office_home()
+    home.mkdir(parents=True, exist_ok=True)
+    with open(home / "hub.log", "a", encoding="utf-8") as log:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--background", "--port", str(port)],
+                         stdout=log, stderr=subprocess.STDOUT, **_detached_kwargs())
+
+
+def app_browser() -> str | None:
+    """A Chromium browser that supports --app (a window without the address bar)."""
+    override = os.environ.get("DEVFLOW_OFFICE_BROWSER")
+    if override:
+        return override if Path(override).is_file() else shutil.which(override)
+    candidates: list[str] = []
+    if sys.platform == "darwin":
+        for base in ("/Applications", str(Path.home() / "Applications")):
+            candidates += [f"{base}/Google Chrome.app/Contents/MacOS/Google Chrome",
+                           f"{base}/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                           f"{base}/Brave Browser.app/Contents/MacOS/Brave Browser",
+                           f"{base}/Chromium.app/Contents/MacOS/Chromium"]
+    elif os.name == "nt":
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates += [rf"{pf86}\Microsoft\Edge\Application\msedge.exe", rf"{pf}\Microsoft\Edge\Application\msedge.exe",
+                       rf"{pf}\Google\Chrome\Application\chrome.exe", rf"{pf86}\Google\Chrome\Application\chrome.exe"]
+        if local:
+            candidates.append(rf"{local}\Google\Chrome\Application\chrome.exe")
+    else:
+        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge",
+                     "brave-browser"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+    return next((c for c in candidates if Path(c).is_file()), None)
+
+
+def open_window(url: str) -> str:
+    """Open the hub as an app window (Edge/Chrome --app) or, failing that, a browser tab."""
+    _write_private_json(office_home() / "opened.json", {"at": time.time()})
+    browser = app_browser() if os.environ.get("DEVFLOW_OFFICE_WINDOW", "app") != "tab" else None
+    if browser:
+        try:
+            subprocess.Popen([browser, f"--app={url}", "--window-size=1480,920"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, **_detached_kwargs())
+            return "app"
+        except OSError:
+            pass
+    webbrowser.open(url)
+    return "tab"
+
+
+def opened_recently() -> bool:
+    data = _read_json(office_home() / "opened.json")
+    return isinstance(data, dict) and time.time() - float(data.get("at", 0) or 0) < OPEN_DEBOUNCE_SECONDS
+
+
+def _note_project(target: Path) -> None:
+    """Make the project a tab right away, before its first telemetry event."""
+    if not (target / ".devflow").is_dir():
+        return
+    spec = importlib.util.spec_from_file_location("devflow_office_recorder_for_hub",
+                                                  SCRIPTS_DIR / "devflow_office_recorder.py")
+    recorder = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(recorder)
+    recorder.note_project(target)
+
+
+def ensure(target: Path, port: int, open_view: bool = True) -> int:
+    """Make sure one hub runs (start or replace it in the background), then show it.
+
+    Never fails the caller: claude-devflow must start Claude even if the hub cannot.
+    """
+    if os.environ.get("DEVFLOW_OFFICE", "1") == "0":
+        return 0
+    try:
+        _note_project(target)
+    except Exception as exc:
+        print(f"devflow-office: proje kaydedilemedi: {exc}", file=sys.stderr)
+    if os.environ.get("DEVFLOW_MAP_AUTO", "1") != "0" and (target / ".devflow").is_dir():
+        try:
+            md = map_data()
+            md.code_map().start_background_build(md.map_root_for(target))
+        except Exception as exc:
+            print(f"devflow-office: kod haritası başlatılamadı: {exc}", file=sys.stderr)
+
+    health = probe(port)
+    if health and health.get("foreign"):
+        print(f"devflow-office: {port} portu başka bir programda; ofis açılmadı "
+              "(DEVFLOW_OFFICE_PORT ile başka port seçin).", file=sys.stderr)
+        return 0
+    if health and health.get("version") != CODE_VERSION:
+        if health.get("mode") == "background" and request_shutdown(port):
+            health = None
+        else:
+            print("devflow-office: açık ofis eski sürüm; yenisi için o pencereyi kapatıp "
+                  "`claude-devflow office` ile yeniden açın.", file=sys.stderr)
+    started = False
+    if health is None:
+        spawn_hub(port)
+        deadline = time.time() + 5
+        while time.time() < deadline and health is None:
+            time.sleep(0.15)
+            health = probe(port, timeout=0.3)
+            health = None if health and health.get("foreign") else health
+        if health is None:
+            print(f"devflow-office: ofis başlatılamadı; ayrıntı: {office_home() / 'hub.log'}", file=sys.stderr)
+            return 0
+        started = True
+    url = hub_url(port)
+    if (open_view and os.environ.get("DEVFLOW_OFFICE_OPEN", "1") != "0"
+            and not health.get("clients") and not opened_recently()):
+        how = open_window(url)
+        print(f"DevFlow Ofis: {url} ({'uygulama penceresi' if how == 'app' else 'tarayıcı'})", file=sys.stderr)
+    elif started:
+        print(f"DevFlow Ofis arka planda: {url}", file=sys.stderr)
+    return 0
+
+
+def idle_watch(server: OfficeServer, stop: threading.Event, idle_seconds: float) -> None:
+    """Background hub: exit when no window is open and no project moved for a long time."""
+    while not stop.wait(60):
+        if server.clients:
+            continue
+        last_project = max([float(e.get("last", 0) or 0) for e in
+                            ((_read_json(office_home() / "projects.json") or {}).get("projects") or {}).values()
+                            if isinstance(e, dict)] or [0.0])
+        if time.time() - max(server.last_client, last_project, server.started) > idle_seconds:
+            print("devflow-office: uzun süre hareket yok, hub kapanıyor.", file=sys.stderr)
+            server.shutdown()
+            return
 
 
 # ---------------------------------------------------------------------------
@@ -893,28 +1364,72 @@ class Demo:
 def lan_addresses() -> list[str]:
     found = set()
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect(("192.0.2.1", 9))  # no packet is sent; picks the LAN interface
-            found.add(probe.getsockname()[0])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe_socket:
+            probe_socket.connect(("192.0.2.1", 9))  # no packet is sent; picks the LAN interface
+            found.add(probe_socket.getsockname()[0])
     except OSError:
         pass
     return sorted(a for a in found if is_lan_client(a) and not a.startswith("127."))
 
 
+def hub_command(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="devflow_office.py " + argv[0])
+    parser.add_argument("--target", default=".")
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--no-open", action="store_true")
+    args = parser.parse_args(argv[1:])
+    port = hub_port(args.port)
+    if argv[0] == "ensure":
+        return ensure(Path(args.target).resolve(), port, open_view=not args.no_open)
+    health = probe(port)
+    if argv[0] == "doctor":
+        if health and health.get("foreign"):
+            print(f"  [uyarı]  ofis     {port} portu başka bir programda (DEVFLOW_OFFICE_PORT)")
+        elif health:
+            print(f"  [ok]     ofis     {hub_url(port)} ({health.get('mode')}, sürüm {health.get('version')}"
+                  f"{'' if health.get('version') == CODE_VERSION else ', eski — claude-devflow yeniler'})")
+        else:
+            print("  [kapalı] ofis     claude-devflow ile arka planda açılır")
+        browser = app_browser()
+        print(f"  [ok]     pencere {browser}" if browser else
+              "  [uyarı]  pencere Chrome/Edge bulunamadı; ofis normal tarayıcı sekmesinde açılır")
+        return 0
+    if argv[0] == "stop":
+        if not health or health.get("foreign"):
+            print("Açık bir DevFlow ofisi yok.")
+            return 0
+        if request_shutdown(port):
+            print("DevFlow ofisi kapatıldı.")
+            return 0
+        print("devflow-office: ofis kapatılamadı (önde çalışıyorsa o terminalde Ctrl+C).", file=sys.stderr)
+        return 1
+    if not health or health.get("foreign"):
+        print("Açık bir DevFlow ofisi yok; `claude-devflow` veya `claude-devflow office` ile açın.", file=sys.stderr)
+        return 1
+    open_window(hub_url(port))
+    return 0
+
+
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] and argv[0] in ("ensure", "stop", "open", "doctor"):
+        return hub_command(argv)
     parser = argparse.ArgumentParser(description="DevFlow Ofis — canlı ofis görünümü")
     parser.add_argument("--target", default=None, help="Her zaman gösterilecek proje (varsayılan: bulunulan klasör)")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--demo", action="store_true", help="Örnek iki ofisi canlı oynat")
-    parser.add_argument("--no-open", action="store_true", help="Tarayıcıyı otomatik açma")
+    parser.add_argument("--no-open", action="store_true", help="Pencere açma")
     parser.add_argument("--share", action="store_true",
                         help="Bu bilgisayarın ofislerini yerel ağda salt okunur, token'la paylaş")
     parser.add_argument("--new-token", action="store_true", help="--share için yeni token üret (eskisi geçersiz)")
     parser.add_argument("--remote", metavar="HOST[:PORT]", help="Paylaşılan bir ofisi uzak sekme olarak ekle")
     parser.add_argument("--token", help="--remote için paylaşan bilgisayarın token'ı")
     parser.add_argument("--forget-remote", metavar="HOST", help="Kayıtlı uzak ofisi kaldır ve çık")
+    parser.add_argument("--background", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    # The demo gets its own port so it never collides with the real hub.
+    port = args.port or (DEMO_PORT if args.demo else hub_port())
 
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print("devflow-office: --host yalnızca yerel adres olabilir; ağa açmak için --share kullanın.", file=sys.stderr)
@@ -931,6 +1446,27 @@ def main(argv=None) -> int:
         save_remote(args.remote, args.token)
         print(f"Uzak ofis kaydedildi: {args.remote}. Bundan sonra her açılışta sekme olarak gelir.")
 
+    target = Path(args.target or ".").resolve()
+    if not args.demo and not args.background:
+        health = probe(port)
+        if health and not health.get("foreign"):
+            if args.share and health.get("mode") == "background":
+                # Restart in the foreground with sharing on; claude-devflow will reuse it.
+                request_shutdown(port)
+            elif args.share:
+                print("devflow-office: ofis zaten önde açık; paylaşım için onu kapatıp --share ile açın.",
+                      file=sys.stderr)
+                return 1
+            else:
+                try:
+                    _note_project(target)
+                except Exception:
+                    pass
+                if not args.no_open:
+                    open_window(hub_url(port))
+                print(f"DevFlow Ofis zaten açık: {hub_url(port)}")
+                return 0
+
     stop = threading.Event()
     demos: list[Demo] = []
     if args.demo:
@@ -939,8 +1475,9 @@ def main(argv=None) -> int:
             demo.reset()
             threading.Thread(target=demo.run_forever, args=(stop,), daemon=True).start()
         office = MultiOffice([d.target for d in demos], use_registry=False)
+    elif args.background:
+        office = MultiOffice([])
     else:
-        target = Path(args.target or ".").resolve()
         # claude-devflow always passes --target $PWD; pin it only when it is a DevFlow project.
         pinned = [target] if (target / ".devflow").is_dir() else []
         office = MultiOffice(pinned)
@@ -951,23 +1488,33 @@ def main(argv=None) -> int:
 
     token = share_token(new=args.new_token) if args.share else None
     bind = "0.0.0.0" if args.share else args.host
+    mode = "background" if args.background else ("demo" if args.demo else "foreground")
+    hub_token = secrets.token_urlsafe(18)
     threading.Thread(target=office.watch, args=(stop,), daemon=True).start()
     try:
-        server = OfficeServer((bind, args.port), make_handler(office, token))
+        server = OfficeServer((bind, port), make_handler(office, token), mode=mode, hub_token=hub_token)
     except OSError as exc:
-        print(f"devflow-office: {bind}:{args.port} açılamadı ({exc}). --port ile başka port deneyin.",
+        print(f"devflow-office: {bind}:{port} açılamadı ({exc}). --port ile başka port deneyin.",
               file=sys.stderr)
         return 1
-    url = f"http://127.0.0.1:{args.port}/"
-    print(f"DevFlow Ofis: {url}  — durdurmak için Ctrl+C")
+    if not args.demo:
+        write_hub_file(port, mode, hub_token)
+    url = hub_url(port)
+    if args.background:
+        idle = float(os.environ.get("DEVFLOW_OFFICE_IDLE_HOURS", DEFAULT_IDLE_HOURS) or DEFAULT_IDLE_HOURS) * 3600
+        threading.Thread(target=idle_watch, args=(server, stop, idle), daemon=True).start()
+        print(f"{datetime.now().isoformat(timespec='seconds')} DevFlow Ofis hub {url} (pid {os.getpid()}, "
+              f"sürüm {CODE_VERSION})", flush=True)
+    else:
+        print(f"DevFlow Ofis: {url}  — durdurmak için Ctrl+C")
     if token:
         name = socket.gethostname().split(".")[0]
         print("Paylaşım açık (salt okunur, yalnızca yerel ağ). İzleyen bilgisayarda şunu çalıştırın:")
         print(f"  claude-devflow office --remote {name}.local --token {token}")
         for address in lan_addresses():
-            print(f"  (ad çözülmezse: --remote {address}:{args.port})")
-    if not args.no_open:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+            print(f"  (ad çözülmezse: --remote {address}:{port})")
+    if not args.no_open and not args.background:
+        threading.Timer(0.6, lambda: open_window(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -975,6 +1522,8 @@ def main(argv=None) -> int:
     finally:
         stop.set()
         server.server_close()
+        if not args.demo:
+            clear_hub_file()
         for demo in demos:
             demo.cleanup()
     return 0

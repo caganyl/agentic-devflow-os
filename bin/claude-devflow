@@ -5,15 +5,21 @@
 #       Bulunulan klasörü scripts/devflow_bootstrap.sh ile hazırlar (plugin
 #       eskiyse build, git + req-001-bootstrap branch, CLAUDE.md, rule'lar,
 #       docs iskeleti, REQ-001 manifesti, .devflow/) ve
-#       `claude --plugin-dir dist/devflow-plugin` başlatır.
+#       `claude --plugin-dir dist/devflow-plugin` başlatır. Aynı komut ofis
+#       hub'ını arka planda açar (ofis, kontrol odası, kod haritası tek
+#       pencerede; açık pencere yoksa uygulama penceresi açılır), kod
+#       haritası eksik/eskiyse arka planda kurar ve Claude'un altına DevFlow
+#       durum satırını ekler. Kapatmak için: DEVFLOW_OFFICE=0,
+#       DEVFLOW_OFFICE_OPEN=0 (pencere açma), DEVFLOW_MAP_AUTO=0,
+#       DEVFLOW_STATUSLINE=0.
 #
 #   claude-devflow launch --objective "REQ-NNN: ..." --req-id REQ-NNN [--dry-run] [--agent-teams]
 #       Bulunulan proje için managed run başlatır
 #       (scripts/devflow_operations.py launch --target "$PWD" ...).
 #
-#   claude-devflow office [--demo] [--port N] [--no-open]
-#       Aktif DevFlow projelerini canlı ofis görünümünde sekmeler halinde açar
-#       (scripts/devflow_office.py; yalnızca 127.0.0.1, salt okunur).
+#   claude-devflow office [--demo] [--port N] [--no-open] | office stop
+#       Ofis penceresini açar (hub kapalıysa önde çalıştırır); aktif DevFlow
+#       projeleri sekmeler halinde gelir (yalnızca 127.0.0.1, salt okunur).
 #       --share: bu bilgisayarın ofislerini yerel ağda token'la paylaşır;
 #       --remote HOST --token T: paylaşılan ofisi uzak sekme olarak ekler.
 #
@@ -68,7 +74,7 @@ die() {
 }
 
 usage() {
-  sed -n '2,33p' "$DEVFLOW_HOME/bin/claude-devflow" | sed 's/^# \{0,1\}//'
+  sed -n '2,39p' "$DEVFLOW_HOME/bin/claude-devflow" | sed 's/^# \{0,1\}//'
   printf '\nDEVFLOW_HOME: %s\n' "$DEVFLOW_HOME"
 }
 
@@ -117,6 +123,9 @@ case "${1:-}" in
     else
       printf '  [yok]    graphify opsiyonel; kod haritası için: uv tool install graphifyy==0.9.93\n'
     fi
+    if command -v python3 >/dev/null 2>&1; then
+      python3 "$DEVFLOW_HOME/scripts/devflow_office.py" doctor || true
+    fi
     if command -v claude-devflow >/dev/null 2>&1; then
       printf '  [ok]     PATH     %s\n' "$(command -v claude-devflow)"
     else
@@ -136,6 +145,9 @@ case "${1:-}" in
   office)
     shift
     command -v python3 >/dev/null 2>&1 || die "eksik araç: python3 (claude-devflow doctor)"
+    case "${1:-}" in
+      stop|open) exec python3 "$DEVFLOW_HOME/scripts/devflow_office.py" "$@" ;;
+    esac
     exec python3 "$DEVFLOW_HOME/scripts/devflow_office.py" --target "$PWD" "$@"
     ;;
   launch)
@@ -154,6 +166,19 @@ bash "$DEVFLOW_HOME/scripts/devflow_bootstrap.sh" "$PWD"
 # Bootstrap framework repo içinde hiçbir şey yapmadan çıkar; plugin yine de gerekir.
 if [ ! -f "$PLUGIN_DIR/.claude-plugin/plugin.json" ]; then
   python3 "$DEVFLOW_HOME/scripts/build_devflow_plugin.py" >/dev/null
+fi
+
+# Ofis hub'ı + kod haritası arka planda; başarısız olsa da Claude açılır.
+if [ "${DEVFLOW_OFFICE:-1}" != "0" ]; then
+  python3 "$DEVFLOW_HOME/scripts/devflow_office.py" ensure --target "$PWD" || true
+fi
+
+# Durum satırı yalnızca bu oturum için (--settings); ~/.claude'a dokunulmaz.
+if [ "${DEVFLOW_STATUSLINE:-1}" != "0" ]; then
+  statusline_settings="$(python3 "$DEVFLOW_HOME/scripts/devflow_statusline.py" settings 2>/dev/null || true)"
+  if [ -n "$statusline_settings" ]; then
+    set -- --settings "$statusline_settings" "$@"
+  fi
 fi
 
 if ponytail_enabled; then

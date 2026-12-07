@@ -1,9 +1,12 @@
 # claude-devflow.ps1 - Windows PowerShell entry point, same behavior as bin/claude-devflow.
 #
 #   claude-devflow [claude args...]   bootstrap the current folder, start Claude with DevFlow
-#                                     (and Ponytail when node is available)
+#                                     (and Ponytail when node is available); also starts the
+#                                     office hub in the background (office, control room, code
+#                                     map in one app window), builds a missing/stale code map in
+#                                     the background and adds the DevFlow status line
 #   claude-devflow launch ...         managed run (scripts/devflow_operations.py launch)
-#   claude-devflow office ...         live office view (scripts/devflow_office.py)
+#   claude-devflow office ...         office window (scripts/devflow_office.py); office stop
 #   claude-devflow map [cmd ...]      Graphify code map (scripts/devflow_code_map.py; default: build)
 #   claude-devflow doctor             check prerequisites
 #
@@ -11,7 +14,9 @@
 #   function claude-devflow { & "$env:DEVFLOW_HOME\scripts\claude-devflow.ps1" @args }
 #
 # Environment: DEVFLOW_HOME (defaults to this file's repo), DEVFLOW_BASH (Git Bash path),
-# DEVFLOW_PONYTAIL=0 (skip Ponytail). Proxy variables are left as the caller set them.
+# DEVFLOW_PONYTAIL=0 (skip Ponytail), DEVFLOW_OFFICE=0 (no office hub), DEVFLOW_OFFICE_OPEN=0
+# (no window), DEVFLOW_MAP_AUTO=0 (no background map build), DEVFLOW_STATUSLINE=0.
+# Proxy variables are left as the caller set them; the hub talks to 127.0.0.1 without a proxy.
 # Windows PowerShell 5.1 compatible; keep this file ASCII-only.
 
 $ErrorActionPreference = 'Stop'
@@ -58,7 +63,7 @@ $Rest = @($args | Select-Object -Skip 1)
 
 switch ($Sub) {
     { $_ -in @('-h', '--help', 'help') } {
-        Get-Content $PSCommandPath -TotalCount 16 | ForEach-Object { $_ -replace '^# ?', '' }
+        Get-Content $PSCommandPath -TotalCount 20 | ForEach-Object { $_ -replace '^# ?', '' }
         "`nDEVFLOW_HOME: $DevflowHome"
         exit 0
     }
@@ -80,11 +85,14 @@ switch ($Sub) {
         $graphify = Find-Tool @('graphify')
         if ($graphify) { "  [ok]     graphify $(& $graphify --version 2>$null) (opsiyonel kod haritasi)" }
         else { '  [yok]    graphify opsiyonel; kod haritasi icin: uv tool install graphifyy==0.9.93' }
+        if ($Python) { & $Python (Join-Path $DevflowHome 'scripts/devflow_office.py') doctor }
         exit $status
     }
     'office' {
         if (-not $Python) { Fail 'eksik arac: python (claude-devflow doctor)' }
-        & $Python (Join-Path $DevflowHome 'scripts/devflow_office.py') --target $Here @Rest
+        $OfficePy = Join-Path $DevflowHome 'scripts/devflow_office.py'
+        if ($Rest.Count -gt 0 -and $Rest[0] -in @('stop', 'open')) { & $Python $OfficePy @Rest }
+        else { & $Python $OfficePy --target $Here @Rest }
         exit $LASTEXITCODE
     }
     'map' {
@@ -113,6 +121,20 @@ if ($LASTEXITCODE -ne 0) { Fail 'plugin build basarisiz' }
 & $Bash "$($DevflowHome -replace '\\', '/')/scripts/devflow_bootstrap.sh" ($Here -replace '\\', '/')
 if ($LASTEXITCODE -ne 0) { Fail 'bootstrap basarisiz' }
 
+# Office hub + code map in the background; Claude starts even if this fails.
+if ($env:DEVFLOW_OFFICE -ne '0') {
+    try { & $Python (Join-Path $DevflowHome 'scripts/devflow_office.py') ensure --target $Here } catch { }
+}
+
+# Status line for this session only (--settings); ~/.claude is left alone.
+$SettingsArgs = @()
+if ($env:DEVFLOW_STATUSLINE -ne '0') {
+    try {
+        $StatusSettings = & $Python (Join-Path $DevflowHome 'scripts/devflow_statusline.py') settings
+        if ($LASTEXITCODE -eq 0 -and $StatusSettings) { $SettingsArgs = @('--settings', [string]$StatusSettings) }
+    } catch { }
+}
+
 $PluginArgs = @('--plugin-dir', $PluginDir)
 $PonytailManifest = Join-Path $PonytailDir '.claude-plugin/plugin.json'
 if ($env:DEVFLOW_PONYTAIL -ne '0' -and (Test-Path $PonytailManifest) -and (Find-Tool @('node'))) {
@@ -122,5 +144,5 @@ if ($env:DEVFLOW_PONYTAIL -ne '0' -and (Test-Path $PonytailManifest) -and (Find-
     $PluginArgs += @('--plugin-dir', $PonytailDir)
 }
 
-& claude @PluginArgs @args
+& claude @PluginArgs @SettingsArgs @args
 exit $LASTEXITCODE

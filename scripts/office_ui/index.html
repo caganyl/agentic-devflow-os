@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DevFlow Ofis</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%235b9dff'/%3E%3Ctext x='16' y='23' font-size='19' font-family='sans-serif' font-weight='800' text-anchor='middle' fill='%230b0f17'%3ED%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="ui/app.css">
+</head>
+<body data-stream="api/stream">
+<header id="top">
+  <div class="brand">
+    <span class="logo">D</span>
+    <div class="brand-text"><b>DevFlow</b><small id="subtitle">bağlanıyor…</small></div>
+  </div>
+  <nav id="views" aria-label="Görünümler">
+    <button data-view="ofis"><span class="ico">▦</span>Ofis</button>
+    <button data-view="kontrol"><span class="ico">◷</span>Kontrol odası</button>
+    <button data-view="harita"><span class="ico">⬡</span>Kod haritası</button>
+  </nav>
+  <div class="top-right">
+    <button id="alerts" class="ghost" title="Ses ve masaüstü bildirimi">🔔 Uyarıları aç</button>
+    <span id="conn" class="conn"><i></i><span>bağlanıyor</span></span>
+    <span id="clock" class="clock">--:--:--</span>
+  </div>
+</header>
+<nav id="projects" aria-label="Ofisler"></nav>
+<div id="attention" role="alert" hidden></div>
+
+<main>
+  <!-- Ofis (B2) -->
+  <section id="view-ofis" class="view" hidden>
+    <div class="office-wrap">
+      <div id="taskstrip" class="taskstrip"></div>
+      <div class="stage">
+        <canvas id="office-canvas"></canvas>
+        <div class="stage-tools">
+          <button data-act="zoom-in" title="Yakınlaştır">+</button>
+          <button data-act="zoom-out" title="Uzaklaştır">−</button>
+          <button data-act="fit" title="Ofisi sığdır">⤢</button>
+          <button data-act="follow" class="toggle" title="Son hareket eden ajanı takip et">◎ takip</button>
+        </div>
+        <div id="agent-drawer" class="drawer" hidden></div>
+        <div id="office-hint" class="stage-hint">Sürükle: kaydır · Tekerlek: yakınlaştır · Ajana tıkla: ayrıntı</div>
+      </div>
+      <aside class="side">
+        <div class="card" id="run-card"></div>
+        <div class="card" id="gates-card"></div>
+        <div class="card grow" id="log-card"></div>
+        <div class="card" id="roster-card"></div>
+      </aside>
+      <div id="caption" class="caption">Bağlanıyor…</div>
+    </div>
+  </section>
+
+  <!-- Kontrol odası (B4) -->
+  <section id="view-kontrol" class="view" hidden>
+    <div class="control">
+      <div id="kpis" class="kpis"></div>
+      <div class="card timeline-card">
+        <div class="card-head">
+          <h3>Ajan zaman çizelgesi</h3>
+          <div class="seg" id="tl-range">
+            <button data-range="900">15 dk</button><button data-range="3600">1 sa</button>
+            <button data-range="14400">4 sa</button><button data-range="run">Run</button>
+          </div>
+        </div>
+        <div id="timeline" class="timeline"></div>
+      </div>
+      <div class="card flow-card">
+        <div class="card-head"><h3>Görev akışı</h3><span class="muted" id="flow-sub"></span></div>
+        <div id="flow" class="flow"></div>
+      </div>
+      <div class="card gates2-card">
+        <div class="card-head"><h3>Onay kapıları</h3></div>
+        <div id="gates2"></div>
+      </div>
+      <div class="card denies-card">
+        <div class="card-head"><h3>Hook engelleri</h3><span class="muted" id="deny-sub"></span></div>
+        <div id="denies" class="table-wrap"></div>
+      </div>
+      <div class="card feed-card">
+        <div class="card-head"><h3>Olay akışı</h3>
+          <div class="seg small" id="feed-filter">
+            <button data-f="all">Tümü</button><button data-f="agent">Ajan</button><button data-f="file">Dosya</button>
+            <button data-f="human">İnsan</button><button data-f="deny">Engel</button>
+          </div>
+        </div>
+        <div id="feed" class="feed"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Kod haritası (C1-C4) -->
+  <section id="view-harita" class="view" hidden>
+    <div class="mapwrap">
+      <div class="map-toolbar">
+        <div class="seg" id="map-mode">
+          <button data-mode="klasor" title="Klasör → dosya → sembol">Klasör</button>
+          <button data-mode="topluluk" title="Graphify toplulukları, klasörden isimlendirilmiş">Topluluk</button>
+          <button data-mode="katman" title="Mimari katmanlar ve kural ihlalleri">Katman</button>
+          <button data-mode="sehir" title="İzometrik kod şehri">Şehir</button>
+        </div>
+        <div class="search">
+          <input id="map-search" type="search" placeholder="Dosya veya sembol ara…" autocomplete="off" spellcheck="false">
+          <div id="map-results" class="results" hidden></div>
+        </div>
+        <div class="map-toggles">
+          <label title="Bağımlılık kenarları"><span>Kenarlar</span>
+            <select id="map-edges"><option value="selected">Seçili</option><option value="all">Tümü</option><option value="off">Kapalı</option></select></label>
+          <label class="chk"><input type="checkbox" id="map-live" checked> Canlı</label>
+          <label class="chk"><input type="checkbox" id="map-heat" checked> Isı</label>
+          <label class="chk"><input type="checkbox" id="map-viol" checked> İhlaller</label>
+          <label class="chk"><input type="checkbox" id="map-ext"> Dış semboller</label>
+        </div>
+      </div>
+      <div class="map-stage">
+        <canvas id="map-canvas"></canvas>
+        <canvas id="city-canvas" hidden></canvas>
+        <div id="map-crumbs" class="crumbs"></div>
+        <div class="stage-tools">
+          <button data-act="map-fit" title="Tümünü sığdır">⤢</button>
+          <button data-act="city-rot-l" class="city-only" title="Şehri sola döndür">⟲</button>
+          <button data-act="city-rot-r" class="city-only" title="Şehri sağa döndür">⟳</button>
+        </div>
+        <div id="map-tip" class="tip" hidden></div>
+        <div id="map-empty" class="empty" hidden></div>
+      </div>
+      <aside class="side map-side">
+        <div class="card" id="map-status"></div>
+        <div class="card grow" id="map-detail"></div>
+        <div class="card" id="map-live-card"></div>
+        <div class="card" id="map-legend"></div>
+      </aside>
+    </div>
+  </section>
+</main>
+
+<script src="ui/core.js"></script>
+<script src="ui/iso.js"></script>
+<script src="ui/office.js"></script>
+<script src="ui/control.js"></script>
+<script src="ui/map.js"></script>
+<script src="ui/city.js"></script>
+</body>
+</html>
