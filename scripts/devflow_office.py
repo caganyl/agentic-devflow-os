@@ -967,6 +967,7 @@ def make_handler(office: MultiOffice, token: str | None = None):
 # ---------------------------------------------------------------------------
 
 DEFAULT_IDLE_HOURS = 6.0
+START_TIMEOUT = 15.0
 DEMO_PORT = 4747
 OPEN_DEBOUNCE_SECONDS = 30
 
@@ -1007,8 +1008,14 @@ def _local_opener():
 
 def probe(port: int, timeout: float = 0.8) -> dict | None:
     """Our hub's /api/health, {"foreign": True} when another program holds the port, or None."""
+    # TCP first: a listener that never answers HTTP (or a full accept queue) is still "taken".
     try:
-        with _local_opener().open(f"http://127.0.0.1:{port}/api/health", timeout=timeout) as response:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            pass
+    except OSError:
+        return None
+    try:
+        with _local_opener().open(f"http://127.0.0.1:{port}/api/health", timeout=max(timeout, 1.0)) as response:
             data = json.loads(response.read().decode("utf-8"))
         if isinstance(data, dict) and data.get("app") == APP_ID:
             return data
@@ -1019,12 +1026,7 @@ def probe(port: int, timeout: float = 0.8) -> dict | None:
             return {"app": APP_ID, "version": "eski", "mode": "foreground", "clients": 0}
         return {"foreign": True}
     except (urllib.error.URLError, OSError, ValueError):
-        pass
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
-            return {"foreign": True}
-    except OSError:
-        return None
+        return {"foreign": True}
 
 
 def read_hub_file() -> dict:
@@ -1174,13 +1176,21 @@ def ensure(target: Path, port: int, open_view: bool = True) -> int:
     started = False
     if health is None:
         spawn_hub(port)
-        deadline = time.time() + 5
+        # Slow or busy machines (and CI runners) can take seconds to start Python.
+        deadline = time.time() + START_TIMEOUT
         while time.time() < deadline and health is None:
             time.sleep(0.15)
-            health = probe(port, timeout=0.3)
+            health = probe(port, timeout=0.5)
             health = None if health and health.get("foreign") else health
         if health is None:
-            print(f"devflow-office: ofis başlatılamadı; ayrıntı: {office_home() / 'hub.log'}", file=sys.stderr)
+            log = office_home() / "hub.log"
+            try:
+                tail = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-5:]
+            except OSError:
+                tail = []
+            print(f"devflow-office: ofis başlatılamadı; ayrıntı: {log}", file=sys.stderr)
+            for line in tail:
+                print(f"  {line}", file=sys.stderr)
             return 0
         started = True
     url = hub_url(port)

@@ -332,6 +332,7 @@ class EnsureTest(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         with unittest.mock.patch.dict(os.environ, self.env):
             health = office.probe(self.port)
+            self.assertTrue(health, f"hub did not start: {first.stderr}")
             self.assertEqual((health["app"], health["mode"]), (office.APP_ID, "background"))
             hub = office.read_hub_file()
             self.assertEqual((hub["port"], hub["version"]), (self.port, office.CODE_VERSION))
@@ -474,7 +475,9 @@ class LauncherTest(unittest.TestCase):
                 settings = base / "home" / "statusline-settings.json"
                 self.assertIn(f"--settings {settings} --model x", result.stdout)
                 with unittest.mock.patch.dict(os.environ, {"DEVFLOW_OFFICE_HOME": str(base / "home")}):
-                    self.assertEqual(office.probe(port)["mode"], "background")
+                    health = office.probe(port)
+                    self.assertTrue(health, f"hub did not start: {result.stderr}")
+                    self.assertEqual(health["mode"], "background")
                 off = subprocess.run(["sh", str(REPO_ROOT / "bin" / "claude-devflow")], cwd=project, capture_output=True,
                                      text=True, env=dict(env, DEVFLOW_STATUSLINE="0"), timeout=120)
                 self.assertNotIn("--settings", off.stdout)
