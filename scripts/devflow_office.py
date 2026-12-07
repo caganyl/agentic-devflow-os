@@ -63,6 +63,7 @@ import re
 import secrets
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -752,6 +753,13 @@ class OfficeServer(ThreadingHTTPServer):
         self.clients = 0
         self.last_client = time.time()
         self.client_lock = threading.Lock()
+
+    def server_bind(self):
+        # HTTPServer.server_bind calls socket.getfqdn(host): a reverse DNS lookup that can
+        # take many seconds on macOS. The hub only ever needs the address it bound.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name, self.server_port = str(host), port
 
     def client_delta(self, delta: int) -> None:
         with self.client_lock:
@@ -1477,6 +1485,8 @@ def main(argv=None) -> int:
                 print(f"DevFlow Ofis zaten açık: {hub_url(port)}")
                 return 0
 
+    if args.background:
+        print(f"{datetime.now().isoformat(timespec='seconds')} hub başlıyor (pid {os.getpid()}, port {port})", flush=True)
     stop = threading.Event()
     demos: list[Demo] = []
     if args.demo:
